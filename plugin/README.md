@@ -61,7 +61,7 @@ Content-Type: multipart/form-data
 
 ## 安装与启用
 
-从 GitHub 添加（仓库根目录有 `magpie-plugin.json` 指向 `plugin/`）：
+从 GitHub 添加（仓库根目录的 `package.json` 声明了 Magpie hooks 与 middleware）：
 
 ```sh
 magpie plugin add github:ezdemo/magpie-image-safety

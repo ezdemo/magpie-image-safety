@@ -9,7 +9,7 @@
 
 ## 在 Magpie 中安装插件
 
-仓库根目录的 `magpie-plugin.json` 指向 `plugin/`，Magpie（≥ 0.1.7851，支持 async gateway hooks）可直接从 GitHub 仓库安装：
+仓库根目录的 `package.json` 声明了 Magpie hooks 与 middleware（指向 `plugin/`），Magpie（≥ 0.1.7851，支持 async gateway hooks）可直接从 GitHub 仓库安装：
 
 ```sh
 magpie plugin add github:ezdemo/magpie-image-safety
@@ -101,7 +101,7 @@ node --test
 ## 目录
 
 ```
-magpie-plugin.json         Magpie 仓库元数据：插件在 plugin/ 子目录
+package.json               Magpie 插件清单（hooks / middleware 指向 plugin/）
 plugin/                    Magpie 网关插件（hooks + middleware + 测试）
 service/                   图片检测服务：Blood 源码、Dockerfile、预构建 Linux 二进制、模型与库
   server/                  Blood 服务源码 + ONNX Runtime C shim

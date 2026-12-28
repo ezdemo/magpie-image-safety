@@ -1,0 +1,41 @@
+{
+  "name": "magpie-image-stripper",
+  "version": "0.2.0",
+  "description": "Magpie gateway plugin: classify images through an image-safety backend and send only SFW images.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test plugin/image-stripper.test.js plugin/image-stripper.hooks.test.js"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "gateway-middleware",
+    "gateway-hooks",
+    "image",
+    "moderation",
+    "nsfw",
+    "privacy"
+  ],
+  "magpie": {
+    "hooks": "./plugin/image-stripper.hooks.js",
+    "middleware": "./plugin/image-stripper.middleware.js",
+    "options": {
+      "action": "strip",
+      "backendUrl": "http://127.0.0.1:8765",
+      "placeholder": "[图片已移除]",
+      "message": "图片未通过安全检测，请求已被 magpie-image-stripper 拒绝。",
+      "allowedLabels": [
+        "SFW"
+      ],
+      "minScore": 0,
+      "backendTimeoutMs": 5000,
+      "maxImageBytes": 20971520,
+      "cache": true,
+      "cacheMaxEntries": 256,
+      "maxDepth": 80,
+      "maxNodes": 100000,
+      "gatewayTimeoutMs": 8000
+    }
+  }
+}
