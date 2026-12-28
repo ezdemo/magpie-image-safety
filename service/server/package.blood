@@ -1,0 +1,24 @@
+Package {
+    name: "safety_server"
+    version: "0.1.0"
+    entry: "safety_server.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["ort_shim_*"]
+        common: Link {
+            c_sources: ["c/ort_shim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11"]
+        }
+        windows: Link {
+            c_flags: ["-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE"]
+            libs: ["kernel32"]
+        }
+        linux: Link {
+            libs: ["dl"]
+        }
+    } }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "image", source: .Blood },
+    ]
+}

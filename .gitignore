@@ -1,0 +1,26 @@
+# Node
+node_modules/
+npm-debug.log*
+
+# Magpie/service runtime outputs
+service/bin/*.exe
+service/bin/safety-server-go.exe
+service/dist/
+service/service.pid
+service/*.log
+
+# Build caches / temporary toolchains
+.gocache/
+.gomodcache/
+service/work/linux-toolchain/sysroot/
+service/work/linux-toolchain/*.exe
+service/work/graceful/
+service/work/linux-e2e/
+service/work/*.tar
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

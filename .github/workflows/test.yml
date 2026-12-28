@@ -1,0 +1,37 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run plugin tests
+        working-directory: plugin
+        run: node --test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t image-safety-service:ci service
+      - name: Smoke test container
+        run: |
+          docker run -d --name safety-ci -p 18765:8765 image-safety-service:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18765/health >/tmp/health.json 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat /tmp/health.json
+          grep -q '"status":"ok"' /tmp/health.json
+          curl -fsS -X POST http://127.0.0.1:18765/classify \
+            -F "image=@service/test-image.png;type=image/png" | tee /tmp/classify.json
+          grep -q '"label":"SFW"' /tmp/classify.json
+          docker rm -f safety-ci

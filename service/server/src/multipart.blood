@@ -1,0 +1,210 @@
+namespace safety_server
+
+@derive(Copy)
+pub enum MultipartError {
+    InvalidBody,
+    TooLarge,
+    DuplicateImage,
+    MissingImage,
+    EmptyImage,
+}
+
+const CR: u8 = 13u8
+const LF: u8 = 10u8
+
+/// Splits `value` at semicolons that are outside double quotes.
+fn split_semicolons(value: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let in_quotes: bool = false
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if in_quotes && b == '\\' && i + 1u64 < value.len() {
+            i += 2u64
+        } else {
+            if in_quotes {
+                if b == '"' { in_quotes = false }
+            } else if b == '"' {
+                in_quotes = true
+            } else if b == ';' {
+                out.push(value[start..i].clone())
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    out.push(value[start..value.len()].clone())
+    out
+}
+
+/// Strips surrounding double quotes and backslash escapes from a parameter value.
+fn unquote_value(v: str) -> str {
+    if v.len() >= 2u64 && v.byte(0u64) == '"' && v.byte(v.len() - 1u64) == '"' {
+        let out: str = ""
+        let i: u64 = 1u64
+        let end: u64 = v.len() - 1u64
+        while i < end {
+            let b: u8 = v.byte(i)
+            if b == '\\' && i + 1u64 < end {
+                out.push(v[i + 1u64..i + 2u64])
+                i += 2u64
+            } else {
+                out.push(v[i..i + 1u64])
+                i += 1u64
+            }
+        }
+        return out
+    }
+    v.clone()
+}
+
+/// Media type and boundary from a Content-Type header value.
+/// `Err(true)`: not multipart/form-data (415). `Err(false)`: boundary parameter missing (400).
+pub fn content_type_boundary(ct: str) -> Result<str, bool> {
+    if ct.is_empty() { return .Err(true) }
+    let parts: Vec<str> = split_semicolons(ct)
+    let media: str = parts[0u64].trim()
+    if !media.eq_ignore_ascii_case("multipart/form-data") { return .Err(true) }
+    for i in 1..parts.len() {
+        let p: str = parts[i].trim()
+        if p.is_empty() { continue }
+        let eq: u64 = std.text.find_byte_in(p, 0u64, p.len(), '=')
+        if eq >= p.len() { return .Err(true) }
+        let k: str = p[0..eq].trim()
+        if k.eq_ignore_ascii_case("boundary") {
+            let b: str = unquote_value(p[eq + 1u64..p.len()].trim())
+            if b.is_empty() { return .Err(false) }
+            return .Ok(b)
+        }
+    }
+    .Err(false)
+}
+
+/// Finds the next boundary delimiter at or after `from`. A delimiter only counts at the start of
+/// a line (offset 0 or right after LF) and when followed by `--` (closing) or optional spaces /
+/// tabs and a line break. Returns `(delimiter_start, next_line_start, closing)`.
+fn next_boundary(data: [u8], delim: [u8], from: u64) -> Option<(u64, u64, bool)> {
+    let pos: u64 = from
+    while pos + delim.len() <= data.len() {
+        let rel: u64 = std.bytes.find(data, pos, data.len(), delim)
+        if rel >= data.len() { return .None }
+        if rel == 0u64 || data[rel - 1u64] == LF {
+            let after: u64 = rel + delim.len()
+            if after + 2u64 <= data.len() && data[after] == '-' && data[after + 1u64] == '-' {
+                return .Some((rel, after + 2u64, true))
+            }
+            let q: u64 = after
+            let mut_q: u64 = q
+            while mut_q < data.len() && (data[mut_q] == ' ' || data[mut_q] == '\t') { mut_q += 1u64 }
+            if mut_q + 1u64 < data.len() && data[mut_q] == CR && data[mut_q + 1u64] == LF {
+                return .Some((rel, mut_q + 2u64, false))
+            }
+            if mut_q < data.len() && data[mut_q] == LF {
+                return .Some((rel, mut_q + 1u64, false))
+            }
+        }
+        pos = rel + 1u64
+    }
+    .None
+}
+
+/// Value of header `name` in a raw header block (lines separated by LF, optional CR).
+fn find_header_value(block: [u8], name: str) -> Option<str> {
+    let cur: u64 = 0u64
+    while cur < block.len() {
+        let lf: u64 = std.bytes.find_byte(block, cur, block.len(), LF)
+        let mut_end: u64 = lf
+        if mut_end > cur && block[mut_end - 1u64] == CR { mut_end -= 1u64 }
+        let colon: u64 = std.bytes.find_byte(block, cur, mut_end, ':')
+        if colon < mut_end {
+            let key: str = std.text.from_utf8_slice(block[cur..colon]) ?? ""
+            if key.trim().eq_ignore_ascii_case(name) {
+                let val: str = std.text.from_utf8_slice(block[colon + 1u64..mut_end]) ?? ""
+                return .Some(val.trim())
+            }
+        }
+        if lf >= block.len() { break }
+        cur = lf + 1u64
+    }
+    .None
+}
+
+/// The `name` parameter of a `Content-Disposition: form-data` header value, or "".
+fn disposition_name(value: str) -> str {
+    let parts: Vec<str> = split_semicolons(value)
+    if parts.len() == 0u64 { return "" }
+    if !parts[0u64].trim().eq_ignore_ascii_case("form-data") { return "" }
+    for i in 1..parts.len() {
+        let p: str = parts[i].trim()
+        let eq: u64 = std.text.find_byte_in(p, 0u64, p.len(), '=')
+        if eq < p.len() {
+            let k: str = p[0..eq].trim()
+            if k.eq_ignore_ascii_case("name") {
+                return unquote_value(p[eq + 1u64..p.len()].trim())
+            }
+        }
+    }
+    ""
+}
+
+fn part_form_name(headers: [u8]) -> str {
+    match find_header_value(headers, "Content-Disposition") {
+        .Some(value) => disposition_name(value),
+        .None => "",
+    }
+}
+
+/// Extracts the single `image` form field from a multipart/form-data body, matching the Go
+/// server's status/message mapping.
+pub fn parse_multipart_image(boundary: str, body: [u8]) -> Result<Vec<u8>, MultipartError> {
+    let delim_vec: Vec<u8> = std.bytes.of_str("--${boundary}")
+    let delim: [u8] = delim_vec.view_of()
+    let first = next_boundary(body, delim, 0u64)
+    let .Some((_b0, after0, closing0)) = first else { return .Err(MultipartError.MissingImage) }
+    if closing0 { return .Err(MultipartError.MissingImage) }
+    let part_start: u64 = after0
+    let found: bool = false
+    let image: Vec<u8> = []
+    loop {
+        // Part headers run until the first empty line.
+        let headers_start: u64 = part_start
+        let cur: u64 = part_start
+        let mut_cur: u64 = cur
+        let headers_end: u64 = 0u64
+        let body_start: u64 = 0u64
+        loop {
+            let lf: u64 = std.bytes.find_byte(body, mut_cur, body.len(), LF)
+            if lf >= body.len() { return .Err(MultipartError.InvalidBody) }
+            let mut_len: u64 = lf - mut_cur
+            if mut_len > 0u64 && body[mut_cur + mut_len - 1u64] == CR { mut_len -= 1u64 }
+            if mut_len == 0u64 {
+                headers_end = mut_cur
+                body_start = lf + 1u64
+                break
+            }
+            mut_cur = lf + 1u64
+        }
+        let next = next_boundary(body, delim, body_start)
+        let .Some((rel, after, closing)) = next else { return .Err(MultipartError.InvalidBody) }
+        let mut_content_end: u64 = rel
+        if mut_content_end >= body_start + 2u64 && body[mut_content_end - 2u64] == CR && body[mut_content_end - 1u64] == LF {
+            mut_content_end -= 2u64
+        } else if mut_content_end >= body_start + 1u64 && body[mut_content_end - 1u64] == LF {
+            mut_content_end -= 1u64
+        }
+        let content: [u8] = body[body_start..mut_content_end]
+        let name: str = part_form_name(body[headers_start..headers_end])
+        if name == "image" {
+            if found { return .Err(MultipartError.DuplicateImage) }
+            if content.len() > MAX_UPLOAD_BYTES { return .Err(MultipartError.TooLarge) }
+            image.push_bytes(content)
+            found = true
+        }
+        if closing { break }
+        part_start = after
+    }
+    if !found { return .Err(MultipartError.MissingImage) }
+    if image.len() == 0u64 { return .Err(MultipartError.EmptyImage) }
+    .Ok(image)
+}

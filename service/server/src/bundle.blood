@@ -1,0 +1,89 @@
+namespace safety_server
+
+/// Model payload appended to the executable by `pack-gui.ps1` (a PE overlay the loader ignores).
+///
+/// Layout, little-endian:
+///   footer (last 16 bytes): payload_offset: u64, magic "SGBNDL01"
+///   at payload_offset:      count: u32, then `count` entries of
+///                           { kind: u32, offset: u64, len: u64 } (offset relative to payload_offset),
+///                           then the entry data.
+pub const BUNDLE_MAGIC: [u8; 8] = b"SGBNDL01"
+pub const BUNDLE_KIND_DLL: u32 = 1u32
+pub const BUNDLE_KIND_MODEL: u32 = 2u32
+pub const BUNDLE_KIND_CONFIG: u32 = 3u32
+const BUNDLE_FOOTER_BYTES: u64 = 16u64
+const BUNDLE_ENTRY_BYTES: u64 = 20u64
+const BUNDLE_MAX_ENTRIES: u64 = 16u64
+
+pub struct EmbeddedBundle {
+    pub present: bool = false,
+    pub dll: Vec<u8> = [],
+    pub model: Vec<u8> = [],
+    pub config: str = "",
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn read_range(fd: std.os.Fd, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if len == 0u64 { return .None }
+    try { .Some(std.sys.Fs.read_exact_at(fd, at, len)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Reads the payload appended to `exe_path`. Any missing, truncated or malformed payload yields
+/// `present: false` instead of an error, so callers can fall back to files on disk.
+pub fn read_bundle(exe_path: str) -> EmbeddedBundle needs { std.sys.Fs } {
+    let none = EmbeddedBundle {}
+    if exe_path.is_empty() { return none }
+    let fd: std.os.Fd = try { std.sys.Fs.open(exe_path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return none }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => return none }
+    if size < BUNDLE_FOOTER_BYTES + 4u64 { return none }
+    let tail: Vec<u8> = match read_range(fd, size - BUNDLE_FOOTER_BYTES, BUNDLE_FOOTER_BYTES) {
+        .Some(v) => v,
+        .None => return none,
+    }
+    let payload_at: u64 = std.bytes.load_u64_le(tail.view_of(), 0u64)
+    if !bytes_equal(tail.view_of()[8u64..16u64], BUNDLE_MAGIC) { return none }
+    let body_end: u64 = size - BUNDLE_FOOTER_BYTES
+    if payload_at < 4u64 || payload_at + 4u64 > body_end { return none }
+    let count_buf: Vec<u8> = match read_range(fd, payload_at, 4u64) {
+        .Some(v) => v,
+        .None => return none,
+    }
+    let count: u64 = std.bytes.load_u32_le(count_buf.view_of(), 0u64).to_u64()
+    if count == 0u64 || count > BUNDLE_MAX_ENTRIES { return none }
+    let table_len: u64 = count * BUNDLE_ENTRY_BYTES
+    if payload_at + 4u64 + table_len > body_end { return none }
+    let table: Vec<u8> = match read_range(fd, payload_at + 4u64, table_len) {
+        .Some(v) => v,
+        .None => return none,
+    }
+    let data_start: u64 = 4u64 + table_len
+    let data_end: u64 = body_end - payload_at
+    let bundle = EmbeddedBundle {}
+    let entries: [u8] = table.view_of()
+    for i in 0..count {
+        let base: u64 = i * BUNDLE_ENTRY_BYTES
+        let kind: u32 = std.bytes.load_u32_le(entries, base)
+        let off: u64 = std.bytes.load_u64_le(entries, base + 4u64)
+        let len: u64 = std.bytes.load_u64_le(entries, base + 12u64)
+        if off < data_start || len == 0u64 || off > data_end || len > data_end - off { continue }
+        if kind == BUNDLE_KIND_DLL && bundle.dll.len() == 0u64 {
+            if read_range(fd, payload_at + off, len) is .Some(v) { bundle.dll = v }
+        } else if kind == BUNDLE_KIND_MODEL && bundle.model.len() == 0u64 {
+            if read_range(fd, payload_at + off, len) is .Some(v) { bundle.model = v }
+        } else if kind == BUNDLE_KIND_CONFIG && bundle.config.is_empty() {
+            if read_range(fd, payload_at + off, len) is .Some(v) {
+                bundle.config = std.text.from_utf8_slice(v.view_of()) ?? ""
+            }
+        }
+    }
+    bundle.present = bundle.model.len() > 0u64 && bundle.dll.len() > 0u64
+    bundle
+}

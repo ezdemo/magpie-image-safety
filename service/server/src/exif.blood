@@ -1,0 +1,160 @@
+namespace safety_server
+
+fn u16_at(data: [u8], at: u64, little: bool) -> u16 {
+    if little { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) }
+}
+
+fn u32_at(data: [u8], at: u64, little: bool) -> u32 {
+    if little { std.bytes.load_u32_le(data, at) } else { std.bytes.load_u32_be(data, at) }
+}
+
+/// Reads tag 0x0112 (Orientation) from the first IFD of a TIFF/EXIF block.
+pub fn tiff_orientation(tiff: [u8]) -> i32 {
+    if tiff.len() < 8u64 { return 0 }
+    let little: bool = false
+    if tiff[0u64] == 'I' && tiff[1u64] == 'I' {
+        little = true
+    } else if tiff[0u64] == 'M' && tiff[1u64] == 'M' {
+        little = false
+    } else {
+        return 0
+    }
+    if u16_at(tiff, 2u64, little) != 42u16 { return 0 }
+    let ifd: u64 = u32_at(tiff, 4u64, little).to_u64()
+    if ifd < 8u64 || ifd + 2u64 > tiff.len() { return 0 }
+    let count: u64 = u16_at(tiff, ifd, little).to_u64()
+    let pos: u64 = ifd + 2u64
+    let i: u64 = 0u64
+    while i < count && pos + 12u64 <= tiff.len() {
+        if u16_at(tiff, pos, little) == 0x0112u16 {
+            if u16_at(tiff, pos + 2u64, little) == 3u16 && u32_at(tiff, pos + 4u64, little) >= 1u32 {
+                return u16_at(tiff, pos + 8u64, little).to_i32()
+            }
+            return 0
+        }
+        pos += 12u64
+        i += 1u64
+    }
+    0
+}
+
+/// Scans JPEG marker segments for the first APP1 `Exif\0\0` payload.
+pub fn jpeg_exif_orientation(data: [u8]) -> i32 {
+    if data.len() < 4u64 || data[0u64] != 0xFFu8 || data[1u64] != 0xD8u8 { return 0 }
+    let i: u64 = 2u64
+    while i + 2u64 <= data.len() {
+        if data[i] != 0xFFu8 { return 0 }
+        while i < data.len() && data[i] == 0xFFu8 { i += 1u64 }
+        if i >= data.len() { return 0 }
+        let marker: u8 = data[i]
+        i += 1u64
+        if marker == 0xD9u8 || marker == 0xDAu8 { return 0 }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            // Standalone marker: no length field follows.
+        } else {
+            if i + 2u64 > data.len() { return 0 }
+            let seg_len: u64 = std.bytes.load_u16_be(data, i).to_u64()
+            if seg_len < 2u64 || i + seg_len > data.len() { return 0 }
+            let seg_start: u64 = i + 2u64
+            let seg_end: u64 = i + seg_len
+            if marker == 0xE1u8 && seg_end - seg_start >= 6u64 {
+                let seg: [u8] = data[seg_start..seg_end]
+                if seg[0u64] == 'E' && seg[1u64] == 'x' && seg[2u64] == 'i' && seg[3u64] == 'f'
+                    && seg[4u64] == 0u8 && seg[5u64] == 0u8 {
+                    let o = tiff_orientation(data[seg_start + 6u64..seg_end])
+                    if o != 0 { return o }
+                }
+            }
+            i += seg_len
+        }
+    }
+    0
+}
+
+/// Finds the first `eXIf` chunk of a PNG stream.
+pub fn png_exif_orientation(data: [u8]) -> i32 {
+    if data.len() < 20u64 || data[0u64] != 0x89u8 || data[1u64] != 'P' || data[2u64] != 'N' || data[3u64] != 'G'
+        || data[4u64] != 0x0Du8 || data[5u64] != 0x0Au8 || data[6u64] != 0x1Au8 || data[7u64] != 0x0Au8 {
+        return 0
+    }
+    let i: u64 = 8u64
+    while i + 8u64 <= data.len() {
+        let n: u64 = std.bytes.load_u32_be(data, i).to_u64()
+        let start: u64 = i + 8u64
+        let end: u64 = start + n
+        if end + 4u64 > data.len() { return 0 }
+        if data[i + 4u64] == 'e' && data[i + 5u64] == 'X' && data[i + 6u64] == 'I' && data[i + 7u64] == 'f' {
+            return tiff_orientation(data[start..end])
+        }
+        if data[i + 4u64] == 'I' && data[i + 5u64] == 'E' && data[i + 6u64] == 'N' && data[i + 7u64] == 'D' {
+            return 0
+        }
+        i = end + 4u64
+    }
+    0
+}
+
+/// Finds the first `EXIF` chunk of a RIFF/WEBP container.
+pub fn webp_exif_orientation(data: [u8]) -> i32 {
+    if data.len() < 12u64 || data[0u64] != 'R' || data[1u64] != 'I' || data[2u64] != 'F' || data[3u64] != 'F'
+        || data[8u64] != 'W' || data[9u64] != 'E' || data[10u64] != 'B' || data[11u64] != 'P' {
+        return 0
+    }
+    let i: u64 = 12u64
+    while i + 8u64 <= data.len() {
+        let n: u64 = std.bytes.load_u32_le(data, i + 4u64).to_u64()
+        let start: u64 = i + 8u64
+        let end: u64 = start + n
+        if end > data.len() { return 0 }
+        if data[i] == 'E' && data[i + 1u64] == 'X' && data[i + 2u64] == 'I' && data[i + 3u64] == 'F' {
+            let mut_start: u64 = start
+            if n >= 6u64 && data[start] == 'E' && data[start + 1u64] == 'x' && data[start + 2u64] == 'i'
+                && data[start + 3u64] == 'f' && data[start + 4u64] == 0u8 && data[start + 5u64] == 0u8 {
+                mut_start = start + 6u64
+            }
+            return tiff_orientation(data[mut_start..end])
+        }
+        i = end + (n & 1u64)
+    }
+    0
+}
+
+/// EXIF orientation (1..8) of `data`, sniffing JPEG, PNG and WebP by magic bytes; 1 when absent.
+pub fn exif_orientation(data: [u8]) -> i32 {
+    let o: i32 = 0
+    if data.len() >= 2u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xD8u8 {
+        o = jpeg_exif_orientation(data)
+    } else if data.len() >= 8u64 && data[0u64] == 0x89u8 && data[1u64] == 'P' {
+        o = png_exif_orientation(data)
+    } else if data.len() >= 12u64 && data[0u64] == 'R' && data[8u64] == 'W' {
+        o = webp_exif_orientation(data)
+    }
+    if o < 1 || o > 8 { 1 } else { o }
+}
+
+/// Applies PIL.ImageOps.exif_transpose's orientation table to an RGBA8 image:
+/// 2 FLIP_LEFT_RIGHT, 3 ROTATE_180, 4 FLIP_TOP_BOTTOM, 5 TRANSPOSE, 6 ROTATE_270,
+/// 7 TRANSVERSE, 8 ROTATE_90.
+pub fn apply_orientation(move src: image.Image, orientation: i32) -> image.Image {
+    if orientation < 2 || orientation > 8 { return src }
+    let w: u64 = src.w.to_u64()
+    let h: u64 = src.h.to_u64()
+    let swap: bool = orientation >= 5
+    let dw: u64 = if swap { h } else { w }
+    let dh: u64 = if swap { w } else { h }
+    let pixels: Vec<u8> = Vec.filled(dw * dh * 4u64, 0u8)
+    let src_px: [u8] = src.pixels.view_of()
+    for y in 0..dh {
+        for x in 0..dw {
+            let sx: u64 = if orientation == 2 { w - 1u64 - x } else if orientation == 3 { w - 1u64 - x } else if orientation == 4 { x } else if orientation == 5 { y } else if orientation == 6 { y } else if orientation == 7 { w - 1u64 - y } else { w - 1u64 - y }
+            let sy: u64 = if orientation == 2 { y } else if orientation == 3 { h - 1u64 - y } else if orientation == 4 { h - 1u64 - y } else if orientation == 5 { x } else if orientation == 6 { h - 1u64 - x } else if orientation == 7 { h - 1u64 - x } else { x }
+            let di: u64 = (y * dw + x) * 4u64
+            let si: u64 = (sy * w + sx) * 4u64
+            pixels[di] = src_px[si]
+            pixels[di + 1u64] = src_px[si + 1u64]
+            pixels[di + 2u64] = src_px[si + 2u64]
+            pixels[di + 3u64] = src_px[si + 3u64]
+        }
+    }
+    image.Image { w: dw.to_u32(), h: dh.to_u32(), pixels: move pixels }
+}

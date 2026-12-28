@@ -1,0 +1,305 @@
+namespace safety_server
+
+pub const MAX_UPLOAD_BYTES: u64 = 20u64 * 1024u64 * 1024u64
+pub const APP_VERSION: str = "1.0.0"
+const REQUEST_TIMEOUT_MS: u64 = 30_000u64
+/// Buffered-body ceiling: uploads above `MAX_UPLOAD_BYTES` must reach `handle_classify` so the
+/// JSON 413 answer is the same as the Go server's; anything past this cap is refused pre-body.
+const MAX_BUFFERED_BODY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+const SHUTDOWN_DRAIN_MS: u64 = 10_000u64
+
+pub fn json_response(status: u16, body: str) -> http.Response {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    http.Response.bytes(status, move bytes)
+        .with_header("Content-Type", "application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+pub fn error_response(status: u16, message: str) -> http.Response {
+    json_response(status, error_json(message))
+}
+
+/// `GET /ui`: the terminal-styled web console embedded in the binary (`UI_HTML`).
+pub fn ui_response() -> http.Response {
+    let bytes: Vec<u8> = std.bytes.of_str(UI_HTML)
+    http.Response.bytes(200u16, move bytes)
+        .with_header("Content-Type", "text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+fn classify_failure_response(f: ClassifyFailure) -> http.Response {
+    match f {
+        .InvalidImage => error_response(422u16, "invalid or unsupported image"),
+        .TooManyPixels => error_response(413u16, "image has too many pixels"),
+        .Internal => error_response(500u16, "internal server error"),
+    }
+}
+
+fn multipart_failure_response(e: MultipartError) -> http.Response {
+    match e {
+        .InvalidBody => error_response(400u16, "invalid multipart body"),
+        .TooLarge => error_response(413u16, "upload exceeds 20 MiB limit"),
+        .DuplicateImage => error_response(400u16, "only one image field is allowed"),
+        .MissingImage => error_response(400u16, "multipart field 'image' is required"),
+        .EmptyImage => error_response(400u16, "image field is empty"),
+    }
+}
+
+fn handle_classify(mut req: http.Request, session: u64, labels: Vec<str>, model_version: str) -> http.Response needs { OrtShim } {
+    if req.head.chunked || req.header("Transfer-Encoding") is .Some(_) {
+        return error_response(400u16, "Transfer-Encoding is not supported; use Content-Length")
+    }
+    let content_length: u64 = req.head.content_length
+    if content_length == 0u64 {
+        return error_response(400u16, "request body is empty")
+    }
+    if content_length > MAX_UPLOAD_BYTES {
+        return error_response(413u16, "upload exceeds 20 MiB limit")
+    }
+    let content_type: str = req.header("Content-Type") ?? ""
+    let boundary: str = match content_type_boundary(content_type) {
+        .Ok(b) => b,
+        .Err(not_media_type) => if not_media_type {
+            return error_response(415u16, "Content-Type must be multipart/form-data")
+        } else {
+            return error_response(400u16, "multipart boundary is missing")
+        },
+    }
+    let body: [u8] = req.body_bytes()
+    let image: Vec<u8> = match parse_multipart_image(boundary, body) {
+        .Ok(d) => d,
+        .Err(e) => return multipart_failure_response(e),
+    }
+    match classify_with(session, labels, model_version, image.view_of()) {
+        .Ok(result) => json_response(200u16, result_json(result, labels)),
+        .Err(f) => classify_failure_response(f),
+    }
+}
+
+/// The service's HTTP application: `/health`, `/classify` and the web console `/ui` with the Go
+/// server's status and message contract for the API routes. Provided from the program root so
+/// its ops may reach `OrtShim`. With `available` false (the model could not be opened) every
+/// request answers `503`.
+pub layer ApiApp(session: u64, labels: Vec<str>, model_version: str, available: bool): http.App needs { OrtShim } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0u32)?
+        b.add(.Post, "/classify", 1u32)?
+        b.add(.Get, "/ui", 2u32)?
+        b.add(.Get, "/ui/", 3u32)?
+        ()
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !available {
+            return error_response(503u16, "model is not available")
+        }
+        let path: str = std.text.from_utf8_slice(req.path()) ?? ""
+        let method: http.Method = req.method()
+        if path == "/ui" || path == "/ui/" {
+            if !(method is http.Method.Get) {
+                return error_response(405u16, "method not allowed").with_header("Allow", "GET")
+            }
+            return ui_response()
+        }
+        if path == "/health" {
+            if !(method is http.Method.Get) {
+                return error_response(405u16, "method not allowed").with_header("Allow", "GET")
+            }
+            return json_response(200u16, health_json(labels, model_version))
+        }
+        if path == "/classify" {
+            if !(method is http.Method.Post) {
+                return error_response(405u16, "method not allowed").with_header("Allow", "POST")
+            }
+            return handle_classify(mut req, session, labels, model_version)
+        }
+        error_response(404u16, "not found")
+    }
+}
+
+/// Shared start/stop switch between a GUI thread and `embedded_loop`.
+pub struct EmbedControl {
+    pub desired: bool = false,
+    pub listening: bool = false,
+    pub error: str = "",
+}
+
+fn listen_error_text(kind: std.sys.IoKind, port: u16) -> str {
+    if is_addr_in_use(kind) {
+        "端口 ${port} 已被其他程序占用"
+    } else {
+        "无法监听 127.0.0.1:${port}：${kind.message()}"
+    }
+}
+
+/// Hosts the HTTP service inside the caller's process. While `control.desired` is true the
+/// listener is bound on `127.0.0.1:port` and served; clearing it drains and releases the port
+/// until it is set again. Runs as a long-lived background task; cancel the surrounding scope to
+/// end it (the PID file is removed on the way out).
+pub fn embedded_loop(control: Shared<Mutex<EmbedControl>>, port: u16, root_dir: str, exe_path: str, model_version: str) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let pid: u32 = std.sys.Process.pid()
+    let pid_path: str = std.path.join_in(std.path.host_flavor(), root_dir, "service.pid")
+    defer remove_pid_file(pid_path, pid)
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let want: bool = Shared.with_mutex(control, |c| c.desired)
+        if want {
+            let content: str = pid_json(pid, exe_path, "127.0.0.1", port, model_version, format_unix_seconds(std.sys.Clock.wall().ns.to_u64()))
+            let wrote: bool = write_pid_file(pid_path, content)
+            if !wrote {
+                Shared.with_mutex(control, |mut c| {
+                    c.listening = false
+                    c.desired = false
+                    c.error = "无法写入 service.pid"
+                })
+            } else {
+                Shared.with_mutex(control, |mut c| {
+                    c.listening = true
+                    c.error = ""
+                })
+                let options: http.ServeOptions = http.ServeOptions {
+                    addr: http.LOOPBACK,
+                    config: http.Config { max_body: MAX_BUFFERED_BODY_BYTES, idle_ms: REQUEST_TIMEOUT_MS, write_ms: REQUEST_TIMEOUT_MS },
+                    tick_ms: Option.Some(50u64),
+                    drain_ms: 1_000u64,
+                }
+                let outcome: Result<(), str> = try {
+                    http.serve_with(port, options, |_ms: u64| -> http.TickAction {
+                        if Shared.with_mutex(control, |c| c.desired) { http.TickAction.Continue } else { http.TickAction.Stop }
+                    })?;
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { kind, .. } => .Err(listen_error_text(kind, port)),
+                    e => .Err("无法启动 HTTP 服务：${e}"),
+                }
+                remove_pid_file(pid_path, pid)
+                match outcome {
+                    .Ok(()) => Shared.with_mutex(control, |mut c| { c.listening = false }),
+                    .Err(msg) => Shared.with_mutex(control, |mut c| {
+                        c.listening = false
+                        c.desired = false
+                        c.error = msg.clone()
+                    }),
+                }
+            }
+        }
+        std.tasks.sleep(std.time.millis(60)) ?? ()
+    }
+}
+
+pub fn parse_ipv4_host(host: str) -> Option<u32> {
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 { return .None }
+    let value: u32 = 0u32
+    for i in 0..4u64 {
+        let part: str = parts[i]
+        if part.is_empty() || part.len() > 3u64 { return .None }
+        let n: u64 = std.num.parse_u64(part) ?? 999u64
+        if n > 255u64 { return .None }
+        value = value * 256u32 + n.to_u32()
+    }
+    .Some(value)
+}
+
+fn is_addr_in_use(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.EADDRINUSE,
+        _ => false,
+    }
+}
+
+fn write_pid_file(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let tmp: str = "${path}.tmp"
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let wrote: bool = try { std.sys.Fs.write(tmp, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return false }
+    let renamed: bool = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    renamed
+}
+
+fn remove_pid_file(path: str, pid: u32) needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { return }
+    let raw: [u8] = text
+    let same: bool = try {
+        let c = std.json.Cursor.new(raw)
+        c.field("pid")?.as_u64()? == pid.to_u64()
+    } catch { std.json.Bad { .. } => false }
+    if same {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Binds the listener, writes `service.pid`, prints the listening line and serves until a signal
+/// arrives. Must run inside `provide { ApiApp(...) }` so `http.App` is available. `signals` is
+/// opened by the caller before any threads are spawned so Linux signalfd sees every signal.
+pub fn serve_plan(host: str, port: u16, root_dir: str, exe_path: str, model_version: str, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Process, http.App } {
+    let addr: u32 = match parse_ipv4_host(host) {
+        .Some(a) => a,
+        .None => {
+            write_stderr("Unable to listen on ${host}:${port}: invalid listen address")
+            return 1u8
+        },
+    }
+    let listener: std.os.Fd = try { http.listen_on(addr, port)? } catch { std.sys.IoError { kind, .. } => {
+        let reason: str = if is_addr_in_use(kind) { "port is already in use" } else { kind.message() }
+        write_stderr("Unable to listen on ${host}:${port}: ${reason}")
+        return 1u8
+    } }
+    defer std.sys.Net.close(move listener) ?? ()
+
+    let pid: u32 = std.sys.Process.pid()
+    let pid_path: str = std.path.join_in(std.path.host_flavor(), root_dir, "service.pid")
+    let content: str = pid_json(pid, exe_path, host, port, model_version, format_unix_seconds(std.sys.Clock.wall().ns.to_u64()))
+    if !write_pid_file(pid_path, content) {
+        write_stderr("Unable to write ${pid_path}")
+        return 1u8
+    }
+    defer remove_pid_file(pid_path, pid)
+
+    write_stdout("${listening_json("http://${host}:${port}", pid, model_version)}\n")
+
+    let options: http.ServeOptions = http.ServeOptions {
+        addr,
+        config: http.Config { max_body: MAX_BUFFERED_BODY_BYTES, idle_ms: REQUEST_TIMEOUT_MS, write_ms: REQUEST_TIMEOUT_MS },
+        drain_ms: SHUTDOWN_DRAIN_MS,
+    }
+    let served: bool = try {
+        http.serve_on_signals(listener, signals, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?;
+        true
+    } catch { std.sys.IoError { .. } => false, e => { write_stderr("route error: ${e}"); false } }
+    write_stderr("\nStopping image-safety service...")
+    if !served {
+        write_stderr("Server error.")
+        return 1u8
+    }
+    write_stderr("Image-safety service stopped.")
+    0u8
+}
+
+/// Resolves `--model` or the default search order (exe dir, exe parent, cwd).
+pub fn resolve_model_path(explicit: str, exe_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let candidates: Vec<str> = Vec.new<str>()
+    if !explicit.is_empty() {
+        candidates.push(explicit.clone())
+    } else {
+        let exe_dir: str = std.path.parent_in(flavor, exe_path) ?? "."
+        let exe_parent: str = std.path.parent_in(flavor, exe_dir) ?? "."
+        let models: str = "models"
+        candidates.push(std.path.join(std.path.join(exe_dir, models), MODEL_FILE))
+        candidates.push(std.path.join(std.path.join(exe_parent, models), MODEL_FILE))
+        candidates.push(std.path.join(std.path.join(".", models), MODEL_FILE))
+    }
+    for i in 0..candidates.len() {
+        if std.sys.Fs.exists(candidates[i]) ?? false { return .Ok(candidates[i].clone()) }
+    }
+    if explicit.is_empty() {
+        let searched: str = std.text.join(candidates, "; ")
+        return .Err("model not found: expected models/image-safety-classifier-xs.onnx next to the executable or its parent directory (searched: ${searched})")
+    }
+    .Err("model not found: ${explicit}")
+}

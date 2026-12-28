@@ -1,0 +1,430 @@
+namespace safety_server
+
+/// Web console served at `GET /ui`. Mirrors the Windows GUI (gui/src/view.blood): the same
+/// terminal palette, 1 pt hard borders, 4 pt scanline overlay, layout, texts and interaction
+/// (health probe -> status/info, pick/drop/paste an image -> POST /classify -> label, bars).
+/// Self-contained: inline CSS/JS, no external requests. The service cannot be started or stopped
+/// from the page because the page itself is served by it, so the control card only refreshes.
+pub const UI_HTML: str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Image Safety Service</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230b0f0c'/%3E%3Crect x='3' y='3' width='3' height='10' fill='%23ffb000'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #050807;
+  --card: rgba(11, 15, 12, 0.98);
+  --border: #1f3d2f;
+  --ink: #d1fae5;
+  --muted: #6b7280;
+  --sub: #9ca3af;
+  --green: #39d353;
+  --amber: #ffb000;
+  --red: #ff5f56;
+  --mono: "Cascadia Mono", Consolas, "Cascadia Code", "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { min-height: 100vh; background: var(--bg); color: var(--ink); font-family: var(--mono); font-size: 13px; line-height: 1.4; }
+button { font: inherit; }
+h1, h2 { margin: 0; font-weight: 400; }
+.shell { min-height: 100vh; display: flex; flex-direction: column; }
+.titlebar { flex: none; height: 32px; display: flex; align-items: center; padding-left: 12px; background: #0b0f0c; border-bottom: 1px solid var(--border); }
+.titlebar-mark { color: var(--amber); font-size: 12px; }
+.titlebar-title { color: var(--muted); font-size: 12px; }
+.body { flex: 1; width: 100%; max-width: 1080px; margin: 0 auto; padding: 24px; display: flex; flex-direction: column; gap: 16px; }
+.hero { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 22px; border: 1px solid rgba(57, 211, 83, 0.7); background: linear-gradient(to bottom, #06140c, #0b0f0c); }
+.hero-text { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.hero-title { color: var(--green); font-size: 28px; line-height: 1.2; }
+.hero-sub { color: var(--sub); font-size: 13px; overflow-wrap: anywhere; }
+.hero-status { font-size: 12px; white-space: nowrap; }
+.main { display: flex; flex-direction: column; gap: 16px; }
+.card { display: flex; flex-direction: column; gap: 14px; padding: 16px; background: var(--card); border: 1px solid var(--border); }
+.card-title { color: var(--green); font-size: 22px; line-height: 1.2; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.btn { height: 36px; padding: 0 14px; background: #111827; border: 1px solid #374151; border-radius: 0; color: var(--ink); font-size: 13px; cursor: pointer; white-space: nowrap; transition: background-color 0.18s ease, border-color 0.18s ease; }
+.btn:hover:not(:disabled) { background: #163722; }
+.btn:active:not(:disabled) { background: #0a1e12; }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn-accent { background: #102a1a; border-color: var(--green); color: var(--green); }
+.info { display: flex; flex-direction: column; gap: 6px; }
+.info-row { display: flex; align-items: center; gap: 12px; }
+.info-key { width: 64px; flex: none; color: var(--muted); font-size: 12px; }
+.info-val { min-width: 0; color: var(--ink); font-size: 13px; overflow-wrap: anywhere; }
+.classify.dragging { border-color: var(--green); }
+.classify-input { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.field { flex: 1 1 320px; max-width: 520px; min-width: 0; height: 36px; padding: 0 12px; display: flex; align-items: center; background: var(--bg); border: 1px solid var(--border); border-radius: 0; color: var(--ink); font-size: 13px; text-align: left; cursor: pointer; transition: border-color 0.18s ease; }
+.field:hover { border-color: #2c5a44; }
+.field-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.field.empty .field-label { color: var(--muted); }
+.result { display: flex; flex-direction: column; gap: 14px; }
+.result-head { display: flex; align-items: flex-end; gap: 14px; }
+.result-label { font-size: 28px; line-height: 1.1; }
+.result-prob { font-size: 22px; line-height: 1.1; }
+.result-meta { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.result-bars { display: flex; flex-direction: column; gap: 6px; }
+.bar-row { display: flex; align-items: center; gap: 12px; }
+.bar-key { width: 52px; flex: none; color: var(--ink); font-size: 13px; }
+.bar { color: var(--green); font-size: 13px; white-space: nowrap; }
+.bar-pct { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.empty { color: var(--muted); font-size: 12px; }
+.classify-error { color: var(--red); font-size: 12px; overflow-wrap: anywhere; }
+.noscript { margin: 16px 24px 0; color: var(--red); font-size: 12px; }
+.footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: auto; }
+.muted { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.tone-green { color: var(--green); }
+.tone-amber { color: var(--amber); }
+.tone-red { color: var(--red); }
+.tone-muted { color: var(--muted); }
+.tone-ink { color: var(--ink); }
+.scanlines { position: fixed; inset: 0; z-index: 100; pointer-events: none; opacity: 0.55; background: repeating-linear-gradient(to bottom, rgba(57, 211, 83, 0.035) 0, rgba(57, 211, 83, 0.035) 1px, transparent 1px, transparent 4px); }
+@media (max-width: 640px) {
+  .body { padding: 16px; }
+  .hero { flex-direction: column; align-items: flex-start; gap: 10px; padding: 18px; }
+  .hero-title { font-size: 24px; }
+  .field { flex-basis: 100%; max-width: none; }
+  .bar { font-size: 12px; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="titlebar"><span class="titlebar-mark">▌</span><span class="titlebar-title">IMAGE SAFETY SERVICE</span></header>
+  <div class="body">
+    <section class="hero">
+      <div class="hero-text">
+        <h1 class="hero-title">SAFETY // SERVICE</h1>
+        <div class="hero-sub">&gt; image-safety-classifier-xs · <span id="host-label">127.0.0.1:8765</span></div>
+      </div>
+      <div id="phase" class="hero-status tone-amber">[ STARTING ]</div>
+    </section>
+    <main class="main">
+      <section class="card">
+        <h2 class="card-title">&gt; SERVICE CONTROL</h2>
+        <div class="actions">
+          <button type="button" id="refresh" class="btn">[ 刷新状态 ]</button>
+        </div>
+        <div class="info">
+          <div class="info-row"><span class="info-key">模型</span><span class="info-val" id="v-model">—</span></div>
+          <div class="info-row"><span class="info-key">版本</span><span class="info-val" id="v-version">—</span></div>
+          <div class="info-row"><span class="info-key">标签</span><span class="info-val" id="v-labels">—</span></div>
+          <div class="info-row"><span class="info-key">输入</span><span class="info-val" id="v-input">—</span></div>
+          <div class="info-row"><span class="info-key">运行时</span><span class="info-val" id="v-provider">—</span></div>
+        </div>
+      </section>
+      <section class="card classify" id="classify-card">
+        <h2 class="card-title">&gt; CLASSIFY IMAGE</h2>
+        <div class="classify-input">
+          <button type="button" id="pick" class="field empty" title="选择图片"><span id="pick-label" class="field-label">选择图片…（点击、拖放或粘贴）</span></button>
+          <input type="file" id="file" accept="image/*" hidden>
+          <button type="button" id="run" class="btn btn-accent" disabled>[ 识别 ]</button>
+        </div>
+        <div id="result" class="result"></div>
+      </section>
+    </main>
+    <footer class="footer">
+      <span id="message" class="muted">&gt; 等待操作</span>
+      <span id="endpoint" class="muted">http://127.0.0.1:8765</span>
+    </footer>
+  </div>
+</div>
+<div class="scanlines"></div>
+<noscript><div class="noscript">! 需要启用 JavaScript 才能使用此页面</div></noscript>
+<script>
+(function () {
+  'use strict';
+  var PROBE_MS = 1500;
+  var phase = 'starting';
+  var health = null;
+  var startDeadline = Date.now() + 10000;
+  var message = '等待操作';
+  var selectedFile = null;
+  var classifying = false;
+  var result = null;
+  var classifyError = '';
+  var probing = false;
+
+  function byId(id) { return document.getElementById(id); }
+  var phaseEl = byId('phase');
+  var modelEl = byId('v-model');
+  var versionEl = byId('v-version');
+  var labelsEl = byId('v-labels');
+  var inputEl = byId('v-input');
+  var providerEl = byId('v-provider');
+  var refreshBtn = byId('refresh');
+  var pickBtn = byId('pick');
+  var pickLabel = byId('pick-label');
+  var fileInput = byId('file');
+  var runBtn = byId('run');
+  var resultEl = byId('result');
+  var messageEl = byId('message');
+  var cardEl = byId('classify-card');
+
+  var hostLabel = byId('host-label');
+  if (hostLabel && location.host) { hostLabel.textContent = location.host; }
+  var endpointEl = byId('endpoint');
+  if (endpointEl && location.origin && location.origin !== 'null') { endpointEl.textContent = location.origin; }
+
+  function phaseTag(p) {
+    if (p === 'online') { return '[ ONLINE ]'; }
+    if (p === 'starting') { return '[ STARTING ]'; }
+    if (p === 'error') { return '[ ERROR ]'; }
+    return '[ OFFLINE ]';
+  }
+  function phaseTone(p) {
+    if (p === 'online') { return 'tone-green'; }
+    if (p === 'starting') { return 'tone-amber'; }
+    if (p === 'error') { return 'tone-red'; }
+    return 'tone-muted';
+  }
+  function labelTone(label) {
+    if (label === 'SFW') { return 'tone-green'; }
+    if (label === 'NSFW') { return 'tone-amber'; }
+    if (label === 'NSFL') { return 'tone-red'; }
+    return 'tone-ink';
+  }
+  function barText(percent) {
+    var v = percent > 100 ? 100 : percent;
+    var out = '[';
+    for (var i = 0; i < 20; i++) { out += (i * 5 < v) ? '█' : '░'; }
+    return out + ']';
+  }
+  function fmtFixed(x, digits) {
+    var n = Number(x);
+    if (!isFinite(n)) { n = 0; }
+    return n.toFixed(digits);
+  }
+  function listText(value, sep) {
+    if (Object.prototype.toString.call(value) === '[object Array]') { return value.join(sep); }
+    if (value === undefined || value === null || value === '') { return '—'; }
+    return String(value);
+  }
+
+  function applyProbe(online, h, now) {
+    if (phase === 'starting') {
+      if (online) {
+        phase = 'online';
+        health = h;
+        message = '服务已启动';
+      } else if (now >= startDeadline) {
+        phase = 'error';
+        message = '启动超时：端口 8765 可能被其他程序占用，或模型加载失败';
+      }
+    } else if (phase === 'online') {
+      if (online) {
+        health = h;
+      } else {
+        phase = 'offline';
+        health = null;
+        message = '服务已停止';
+      }
+    } else if (online) {
+      phase = 'online';
+      health = h;
+      message = '已连接到运行中的服务';
+    }
+  }
+
+  function parseHealth(text) {
+    try {
+      var h = JSON.parse(text);
+      if (h && h.status === 'ok') { return h; }
+    } catch (e) {}
+    return null;
+  }
+
+  function refresh() {
+    if (probing) { return; }
+    probing = true;
+    fetch('/health', { cache: 'no-store' }).then(function (res) {
+      if (!res.ok) { return null; }
+      return res.text().then(parseHealth);
+    }).catch(function () {
+      return null;
+    }).then(function (h) {
+      probing = false;
+      applyProbe(!!h, h, Date.now());
+      render();
+    });
+  }
+
+  function renderResult() {
+    while (resultEl.firstChild) { resultEl.removeChild(resultEl.firstChild); }
+    if (classifyError) {
+      var err = document.createElement('div');
+      err.className = 'classify-error';
+      err.textContent = '! ' + classifyError;
+      resultEl.appendChild(err);
+      return;
+    }
+    if (!result) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '> awaiting image...';
+      resultEl.appendChild(empty);
+      return;
+    }
+    var tone = labelTone(result.label);
+    var head = document.createElement('div');
+    head.className = 'result-head';
+    var lab = document.createElement('span');
+    lab.className = 'result-label ' + tone;
+    lab.textContent = result.label;
+    var prob = document.createElement('span');
+    prob.className = 'result-prob ' + tone;
+    prob.textContent = fmtFixed(Number(result.probability) * 100, 2) + '%';
+    var meta = document.createElement('span');
+    meta.className = 'result-meta';
+    meta.textContent = fmtFixed(result.elapsed_ms, 1) + ' ms';
+    head.appendChild(lab);
+    head.appendChild(prob);
+    head.appendChild(meta);
+    resultEl.appendChild(head);
+    var bars = document.createElement('div');
+    bars.className = 'result-bars';
+    var probs = result.probabilities || {};
+    var rows = [['NSFL', probs.NSFL], ['NSFW', probs.NSFW], ['SFW', probs.SFW]];
+    for (var i = 0; i < rows.length; i++) {
+      var p = Number(rows[i][1]);
+      if (!isFinite(p)) { p = 0; }
+      var clamped = p < 0 ? 0 : (p > 1 ? 1 : p);
+      var percent = Math.floor(clamped * 100 + 0.5);
+      var row = document.createElement('div');
+      row.className = 'bar-row';
+      var key = document.createElement('span');
+      key.className = 'bar-key';
+      key.textContent = rows[i][0];
+      var bar = document.createElement('span');
+      bar.className = 'bar';
+      bar.textContent = barText(percent);
+      var pct = document.createElement('span');
+      pct.className = 'bar-pct';
+      pct.textContent = fmtFixed(clamped * 100, 2) + '%';
+      row.appendChild(key);
+      row.appendChild(bar);
+      row.appendChild(pct);
+      bars.appendChild(row);
+    }
+    resultEl.appendChild(bars);
+  }
+
+  function render() {
+    var online = phase === 'online' && health;
+    phaseEl.textContent = phaseTag(phase);
+    phaseEl.className = 'hero-status ' + phaseTone(phase);
+    modelEl.textContent = online ? listText(health.model, ' · ') : '—';
+    versionEl.textContent = online ? listText(health.model_version, ' · ') : '—';
+    labelsEl.textContent = online ? listText(health.labels, ' · ') : '—';
+    inputEl.textContent = online ? listText(health.input_size, ' × ') : '—';
+    providerEl.textContent = online ? listText(health.provider, ' · ') : '—';
+    runBtn.disabled = classifying || !online;
+    messageEl.textContent = '> ' + message;
+    var name = selectedFile ? (selectedFile.name || '粘贴的图片') : '';
+    pickLabel.textContent = name || '选择图片…（点击、拖放或粘贴）';
+    if (name) { pickBtn.classList.remove('empty'); } else { pickBtn.classList.add('empty'); }
+    pickBtn.title = name || '选择图片';
+    renderResult();
+  }
+
+  function setFile(file) {
+    if (!file) { return; }
+    selectedFile = file;
+    render();
+  }
+
+  function classify() {
+    if (classifying) { return; }
+    if (phase !== 'online') {
+      classifyError = '服务未启动，请先启动服务';
+      render();
+      return;
+    }
+    if (!selectedFile) {
+      classifyError = '请选择图片';
+      render();
+      return;
+    }
+    classifying = true;
+    classifyError = '';
+    render();
+    var form = new FormData();
+    form.append('image', selectedFile, selectedFile.name || 'image.bin');
+    fetch('/classify', { method: 'POST', body: form, cache: 'no-store' }).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = JSON.parse(text); } catch (e) { data = null; }
+        classifying = false;
+        if (!res.ok) {
+          classifyError = (data && typeof data.error === 'string' && data.error) ? data.error : ('HTTP ' + res.status);
+          message = '识别失败';
+          render();
+          return;
+        }
+        if (!data || typeof data.label !== 'string' || typeof data.probability !== 'number' || !data.probabilities) {
+          classifyError = '响应解析失败';
+          message = '识别失败';
+          render();
+          return;
+        }
+        result = data;
+        classifyError = '';
+        message = '识别完成：' + data.label;
+        render();
+      });
+    }).catch(function (e) {
+      classifying = false;
+      classifyError = '请求失败：' + (e && e.message ? e.message : String(e));
+      message = '识别失败';
+      render();
+    });
+  }
+
+  refreshBtn.addEventListener('click', function () { refresh(); });
+  pickBtn.addEventListener('click', function () { fileInput.click(); });
+  fileInput.addEventListener('change', function () {
+    if (fileInput.files && fileInput.files.length > 0) { setFile(fileInput.files[0]); }
+    fileInput.value = '';
+  });
+  runBtn.addEventListener('click', function () { classify(); });
+
+  cardEl.addEventListener('dragover', function (e) {
+    e.preventDefault();
+    cardEl.classList.add('dragging');
+  });
+  cardEl.addEventListener('dragleave', function (e) {
+    if (!cardEl.contains(e.relatedTarget)) { cardEl.classList.remove('dragging'); }
+  });
+  cardEl.addEventListener('drop', function (e) {
+    e.preventDefault();
+    cardEl.classList.remove('dragging');
+    var files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length > 0) { setFile(files[0]); }
+  });
+  window.addEventListener('dragover', function (e) { e.preventDefault(); });
+  window.addEventListener('drop', function (e) { e.preventDefault(); });
+
+  window.addEventListener('paste', function (e) {
+    var items = e.clipboardData && e.clipboardData.items;
+    if (!items) { return; }
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].kind === 'file') {
+        var f = items[i].getAsFile();
+        if (f) {
+          setFile(f);
+          e.preventDefault();
+          return;
+        }
+      }
+    }
+  });
+
+  render();
+  refresh();
+  setInterval(refresh, PROBE_MS);
+})();
+</script>
+</body>
+</html>
+"#

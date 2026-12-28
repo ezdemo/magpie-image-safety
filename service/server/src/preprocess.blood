@@ -1,0 +1,63 @@
+namespace safety_server
+
+@derive(Copy)
+pub enum PreprocessError {
+    InvalidImage,
+    TooManyPixels,
+}
+
+pub const MAX_IMAGE_PIXELS: u64 = 40_000_000u64
+
+fn image_caps() -> image.Caps {
+    image.Caps { max_pixels: MAX_IMAGE_PIXELS, max_chunks: 4096u64 }
+}
+
+fn is_png(data: [u8]) -> bool {
+    data.len() >= 8u64 && data[0u64] == 0x89u8 && data[1u64] == 'P' && data[2u64] == 'N' && data[3u64] == 'G'
+        && data[4u64] == 0x0Du8 && data[5u64] == 0x0Au8 && data[6u64] == 0x1Au8 && data[7u64] == 0x0Au8
+}
+
+fn map_image_error(e: image.Error) -> PreprocessError {
+    match e {
+        .PixelLimit { .. } => .TooManyPixels,
+        _ => .InvalidImage,
+    }
+}
+
+/// Decodes to straight RGBA8: PNG uses `pkg/image`'s Pillow-compatible conversion, every other
+/// format the default decoder (JPEG with libjpeg-turbo saturation, WebP with fancy upsampling).
+fn decode_rgba(data: [u8]) -> Result<image.Image, PreprocessError> {
+    let caps = image_caps()
+    if is_png(data) {
+        let img = try { image.png_decode(data, caps, .Pillow)? } catch { e => return .Err(map_image_error(e)) }
+        return .Ok(img)
+    }
+    let img = try { image.decode(data, caps)? } catch { e => return .Err(map_image_error(e)) }
+    .Ok(img)
+}
+
+fn build_input_tensor(resized: image.Image) -> Vec<f32> {
+    let plane: u64 = INPUT_HEIGHT * INPUT_WIDTH
+    let px: [u8] = resized.pixels.view_of()
+    let out: Vec<f32> = Vec.filled(INPUT_ELEMENTS, 0.0f32)
+    for i in 0..plane {
+        out[i] = px[i * 4u64].to_f32()
+        out[plane + i] = px[i * 4u64 + 1u64].to_f32()
+        out[2u64 * plane + i] = px[i * 4u64 + 2u64].to_f32()
+    }
+    out
+}
+
+/// Full Pillow-equivalent preprocessing: decode -> flatten onto white -> EXIF orientation ->
+/// Pillow-compatible bilinear resize to 224x224 -> CHW float32 holding raw 0..255 values.
+pub fn preprocess_bytes(data: [u8]) -> Result<Vec<f32>, PreprocessError> {
+    let img: image.Image = match decode_rgba(data) {
+        .Ok(img) => img,
+        .Err(e) => return .Err(e),
+    }
+    let flat: image.Image = try { image.flatten_rgba(img, 0x00ffffffu32)? } catch { e => return .Err(map_image_error(e)) }
+    let orientation: i32 = exif_orientation(data)
+    let oriented: image.Image = if orientation >= 2 && orientation <= 8 { apply_orientation(move flat, orientation) } else { flat }
+    let resized: image.Image = try { image.resample(oriented, INPUT_WIDTH.to_u32(), INPUT_HEIGHT.to_u32(), .Bilinear)? } catch { e => return .Err(map_image_error(e)) }
+    .Ok(build_input_tensor(resized))
+}

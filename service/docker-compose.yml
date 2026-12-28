@@ -1,0 +1,7 @@
+services:
+  image-safety-service:
+    image: image-safety-service:1.0.0
+    container_name: image-safety-service
+    restart: unless-stopped
+    ports:
+      - "8765:8765"

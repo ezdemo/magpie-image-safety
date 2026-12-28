@@ -1,0 +1,219 @@
+namespace safety_server
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, OrtShim } {
+        // Watch Ctrl+C / Ctrl+Break / close (Windows) and SIGINT / SIGQUIT / SIGTERM (POSIX)
+        // before ONNX Runtime spawns its intra-op threads: on Linux the watcher reads a signalfd,
+        // which only sees signals blocked in every thread, and new threads inherit the mask of
+        // whoever created them.
+        let signals: std.sys.SignalWatcher = try { std.sys.Signals.open([.Int, .Quit, .Term])? } catch { std.sys.IoError { .. } => {
+            write_stderr("Unable to watch for interrupt signals")
+            return 1u8
+        } }
+        defer signals.close() ?? ()
+        match prepare() {
+            .Exit(code) => code,
+            .Serve(plan) => {
+                let ServePlan { host, port, root_dir, exe_path, classifier } = move plan
+                let session: u64 = classifier.session
+                let labels: Vec<str> = classifier.labels.clone()
+                let model_version: str = classifier.model_version.clone()
+                let code: u8 = provide { ApiApp(session, labels, model_version, true) } {
+                    serve_plan(host, port, root_dir, exe_path, classifier.model_version, signals)
+                }
+                close_classifier(classifier)
+                code
+            },
+        }
+    }
+}
+
+pub struct ServePlan {
+    pub host: str,
+    pub port: u16,
+    pub root_dir: str,
+    pub exe_path: str,
+    pub classifier: Classifier,
+}
+
+pub enum Launch {
+    Exit(u8),
+    Serve(ServePlan),
+}
+
+fn usage_text() -> str {
+    "Usage of safety-server:\n  -host string\n    \tlisten address (default: 127.0.0.1)\n  -image string\n    \tclassify one local image, print JSON and exit\n  -model string\n    \tpath to the ONNX model (default: models/image-safety-classifier-xs.onnx)\n  -port int\n    \tlisten port (default: 8765)\n  -version\n    \tprint version and exit\n"
+}
+
+fn write_stdout(text: str) -> () needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    let _ = try { std.sys.Stdio.write_out(bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn write_stderr(text: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+fn flag_error(message: str) -> u8 needs { std.sys.Stdio } {
+    write_stderr(message)
+    write_stderr(usage_text())
+    2u8
+}
+
+fn unexpected_args(args: Vec<str>, from: u64) -> u8 needs { std.sys.Stdio } {
+    let rest: str = ""
+    for j in from..args.len() {
+        if j > from { rest.push(" ") }
+        rest.push(args[j].clone())
+    }
+    write_stderr("error: unexpected arguments: ${rest}")
+    2u8
+}
+
+fn classify_one_image(c: Classifier, image_flag: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, OrtShim } {
+    if !(std.sys.Fs.exists(image_flag) ?? false) {
+        write_stderr("error: stat ${image_flag}: no such file or directory")
+        return 1u8
+    }
+    let data: Vec<u8> = try { std.sys.Fs.read(image_flag)? } catch { e => {
+        write_stderr("error: ${e}")
+        return 1u8
+    } }
+    if data.len() > MAX_UPLOAD_BYTES {
+        write_stderr(error_json("image exceeds 20 MiB limit"))
+        return 1u8
+    }
+    let outcome: Result<ClassifyResult, ClassifyFailure> = classify_bytes(c, data.view_of())
+    match outcome {
+        .Ok(result) => {
+            write_stdout("${result_json(result, c.labels)}\n")
+            0u8
+        },
+        .Err(f) => {
+            match f {
+                .InvalidImage => write_stderr(error_json("invalid or unsupported image")),
+                .TooManyPixels => write_stderr(error_json("image has too many pixels")),
+                .Internal => write_stderr("error: model inference failed"),
+            }
+            1u8
+        },
+    }
+}
+
+/// Parses the command line, handles `--help` / `--version` / `--image`, and opens the model for
+/// the serve path.
+fn prepare() -> Launch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, OrtShim } {
+    let args: Vec<str> = std.os.args()
+    let host: str = "127.0.0.1"
+    let port_value: i64 = 8765i64
+    let model_flag: str = ""
+    let image_flag: str = ""
+    let version_flag: bool = false
+    let help_flag: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        i += 1u64
+        if arg == "--" {
+            if i < args.len() { return .Exit(unexpected_args(args, i)) }
+            break
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            return .Exit(unexpected_args(args, i - 1u64))
+        }
+        let body: str = if arg.starts_with("--") { arg[2u64..arg.len()].clone() } else { arg[1u64..arg.len()].clone() }
+        let eq: u64 = std.text.find_byte_in(body, 0u64, body.len(), '=')
+        let has_inline: bool = eq < body.len()
+        let name: str = if has_inline { body[0..eq].clone() } else { body.clone() }
+        let inline: str = if has_inline { body[eq + 1u64..body.len()].clone() } else { "" }
+        if name == "h" || name == "help" {
+            if has_inline { return .Exit(flag_error("invalid boolean value \"${inline}\" for -${name}")) }
+            help_flag = true
+        } else if name == "version" {
+            if has_inline {
+                if inline == "true" || inline == "1" {
+                    version_flag = true
+                } else if inline == "false" || inline == "0" {
+                    version_flag = false
+                } else {
+                    return .Exit(flag_error("invalid boolean value \"${inline}\" for -${name}"))
+                }
+            } else {
+                version_flag = true
+            }
+        } else if name == "host" || name == "port" || name == "model" || name == "image" {
+            let value: str = if has_inline {
+                inline
+            } else {
+                if i >= args.len() { return .Exit(flag_error("flag needs an argument: -${name}")) }
+                let v: str = args[i].clone()
+                i += 1u64
+                v
+            }
+            if name == "host" {
+                host = value
+            } else if name == "model" {
+                model_flag = value
+            } else if name == "image" {
+                image_flag = value
+            } else {
+                let parsed: Result<i64, str> = try { .Ok(std.num.parse_i64(value)?) } catch { _ => .Err("parse error") }
+                if parsed is .Ok(n) {
+                    port_value = n
+                } else {
+                    return .Exit(flag_error("invalid value \"${value}\" for flag -port: parse error"))
+                }
+            }
+        } else {
+            return .Exit(flag_error("flag provided but not defined: -${name}"))
+        }
+    }
+    if help_flag {
+        write_stderr(usage_text())
+        return .Exit(0u8)
+    }
+    if version_flag {
+        write_stdout("safety-server ${APP_VERSION} (onnxruntime ${ORT_RUNTIME_LABEL}, ${PROVIDER_NAME})\n")
+        return .Exit(0u8)
+    }
+    if port_value < 1i64 || port_value > 65535i64 {
+        write_stderr("error: --port must be between 1 and 65535")
+        return .Exit(2u8)
+    }
+    let port: u16 = port_value.to_u16()
+    let exe_path: str = std.sys.Process.self_path() ?? ""
+    let embedded: Option<Result<Classifier, str>> = if model_flag.is_empty() { open_classifier_embedded(exe_path) } else { .None }
+    let model_path: str = ""
+    let classifier: Classifier = match embedded {
+        .Some(.Ok(c)) => c,
+        .Some(.Err(msg)) => {
+            write_stderr("error: ${msg}")
+            return .Exit(1u8)
+        },
+        .None => {
+            let resolved: str = match resolve_model_path(model_flag, exe_path) {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    write_stderr("error: ${msg}")
+                    return .Exit(1u8)
+                },
+            }
+            model_path = resolved.clone()
+            let dll_path: str = resolve_dll_path(exe_path, resolved)
+            match open_classifier(resolved, dll_path) {
+                .Ok(c) => c,
+                .Err(msg) => {
+                    write_stderr("error: ${msg}")
+                    return .Exit(1u8)
+                },
+            }
+        },
+    }
+    if !image_flag.is_empty() {
+        let code: u8 = classify_one_image(classifier, image_flag)
+        close_classifier(classifier)
+        return .Exit(code)
+    }
+    let root_dir: str = project_root_dir(model_path, exe_path)
+    .Serve(ServePlan { host, port, root_dir, exe_path, classifier })
+}

@@ -1,0 +1,120 @@
+namespace safety_server
+
+pub const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+pub const DEC_DIGITS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+/// Escapes a string for a JSON string literal (quotes, backslashes and control bytes).
+pub fn json_escape(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20u8 {
+            out.push("\\u00")
+            out.push(HEX_DIGITS[(b >> 4).to_u64()])
+            out.push(HEX_DIGITS[(b & 15u8).to_u64()])
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+    }
+    out
+}
+
+/// Rounds half away from zero to 6 decimals, like the Go server's `roundTo(v, 6)`.
+pub fn round6(v: f64) -> f64 {
+    let x: f64 = v * 1_000_000.0
+    let r: f64 = if x >= 0.0 { (x + 0.5).to_u64().to_f64() } else { -(0.0 - ((-x + 0.5).to_u64().to_f64())) }
+    r / 1_000_000.0
+}
+
+/// Rounds half away from zero to 3 decimals, like the Go server's `roundTo(v, 3)`.
+pub fn round3(v: f64) -> f64 {
+    let x: f64 = v * 1_000.0
+    let r: f64 = if x >= 0.0 { (x + 0.5).to_u64().to_f64() } else { -(0.0 - ((-x + 0.5).to_u64().to_f64())) }
+    r / 1_000.0
+}
+
+/// Fixed-point text with trailing fractional zeros (and a bare trailing point) removed, so the
+/// output matches Go's shortest JSON number spelling for a value already rounded to `decimals`.
+pub fn fmt_trimmed(v: f64, decimals: u64) -> str {
+    let s: str = std.text.fmt_f64_fixed(v, decimals)
+    if decimals == 0u64 { return s }
+    let mut_len: u64 = s.len()
+    while mut_len > 0u64 && s.byte(mut_len - 1u64) == '0' { mut_len -= 1u64 }
+    if mut_len > 0u64 && s.byte(mut_len - 1u64) == '.' { mut_len -= 1u64 }
+    s[0..mut_len].clone()
+}
+
+pub fn fmt_prob(v: f64) -> str {
+    fmt_trimmed(round6(v), 6u64)
+}
+
+pub fn fmt_elapsed(v: f64) -> str {
+    fmt_trimmed(round3(v), 3u64)
+}
+
+/// Unix time from a monotonic-independent epoch nanosecond reading, as `secs.frac` with the
+/// fraction's trailing zeros trimmed (the Go PID file's `started_at_unix`).
+pub fn format_unix_seconds(now_ns: u64) -> str {
+    let secs: u64 = now_ns / 1_000_000_000u64
+    let frac: u64 = now_ns % 1_000_000_000u64
+    if frac == 0u64 { return "${secs}" }
+    let digits: str = ""
+    let div: u64 = 100_000_000u64
+    for _i in 0..9u64 {
+        digits.push(DEC_DIGITS[(frac / div) % 10u64])
+        div /= 10u64
+    }
+    let mut_len: u64 = digits.len()
+    while mut_len > 0u64 && digits.byte(mut_len - 1u64) == '0' { mut_len -= 1u64 }
+    "${secs}.${digits[0..mut_len]}"
+}
+
+pub fn error_json(message: str) -> str {
+    "{\"error\":\"${json_escape(message)}\"}"
+}
+
+pub fn health_json(labels: Vec<str>, model_version: str) -> str {
+    let out: str = "{\"status\":\"ok\",\"model\":\"${MODEL_NAME}\",\"model_version\":\"${json_escape(model_version)}\",\"labels\":["
+    for i in 0..labels.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("\"${json_escape(labels[i])}\"")
+    }
+    out.push("],\"input_size\":[${INPUT_CHANNELS},${INPUT_HEIGHT},${INPUT_WIDTH}],\"provider\":\"${PROVIDER_NAME}\"}")
+    out
+}
+
+pub struct ClassifyResult {
+    pub label: str,
+    pub probability: f64,
+    pub probs: Vec<f64>,
+    pub elapsed_ms: f64,
+    pub model_version: str,
+}
+
+pub fn result_json(r: ClassifyResult, labels: Vec<str>) -> str {
+    let out: str = "{\"label\":\"${json_escape(r.label)}\",\"probability\":${fmt_prob(r.probability)},\"probabilities\":{"
+    for i in 0..labels.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("\"${json_escape(labels[i])}\":${fmt_prob(r.probs[i])}")
+    }
+    out.push("},\"model\":\"${MODEL_NAME}\",\"model_version\":\"${json_escape(r.model_version)}\",\"elapsed_ms\":${fmt_elapsed(r.elapsed_ms)}}")
+    out
+}
+
+pub fn listening_json(url: str, pid: u32, model_version: str) -> str {
+    "{\"status\":\"listening\",\"url\":\"${json_escape(url)}\",\"pid\":${pid},\"model\":\"${MODEL_NAME}\",\"model_version\":\"${json_escape(model_version)}\",\"provider\":\"${PROVIDER_NAME}\"}"
+}
+
+pub fn pid_json(pid: u32, script: str, host: str, port: u16, model_version: str, started_at_unix: str) -> str {
+    "{\"pid\":${pid},\"script\":\"${json_escape(script)}\",\"host\":\"${json_escape(host)}\",\"port\":${port},\"model_version\":\"${json_escape(model_version)}\",\"started_at_unix\":${started_at_unix}}"
+}
